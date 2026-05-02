@@ -1,0 +1,77 @@
+syntax = "proto3";
+
+package autonet.cluster;
+
+// Empty request used by the Subscribe RPC.
+message SubscribeRequest {}
+
+// Gear position values match the AutoNET DBC encoding for DrivetrainStatus.
+enum Gear {
+  UNKNOWN = 0;
+  NEUTRAL = 1;
+  REVERSE = 2;
+  PARK    = 4;
+  DRIVE   = 8;
+  GEAR_1  = 16;
+  GEAR_2  = 32;
+  GEAR_3  = 64;
+  GEAR_4  = 128;
+  GEAR_5  = 256;
+  GEAR_6  = 512;
+  GEAR_7  = 1024;
+  GEAR_8  = 2048;
+  GEAR_9  = 4096;
+}
+
+// CAN ID 0x40 — DrivetrainStatus (8 bytes)
+message DrivetrainStatus {
+  float speed_kmh    = 1;  // km/h,  raw * 0.1
+  float engine_rpm   = 2;  // rpm,   raw * 0.25
+  Gear  gear         = 3;  // enum value per DBC VAL_ table
+  float throttle_pos = 4;  // %,     raw * 0.4
+}
+
+// CAN ID 0x41 — EngineHealth (8 bytes)
+message EngineHealth {
+  float coolant_temp    = 1;  // °C,  raw * 1 − 40
+  float oil_pressure    = 2;  // bar, raw * 0.1
+  float battery_voltage = 3;  // V,   raw * 0.1
+  float engine_load     = 4;  // %,   raw * 0.4
+}
+
+// CAN ID 0x42 — FuelRange (8 bytes)
+message FuelRange {
+  float  fuel_level_pct = 1;  // %, raw * 0.4
+  uint32 range_km       = 2;  // km
+}
+
+// CAN ID 0x43 — VehicleStatus (8 bytes, 14 single-bit flags)
+message VehicleStatus {
+  bool turn_left        = 1;
+  bool turn_right       = 2;
+  bool hand_brake       = 3;
+  bool door_open_rf     = 4;
+  bool door_open_lf     = 5;
+  bool door_open_rr     = 6;
+  bool door_open_lr     = 7;
+  bool door_open_bonnet = 8;
+  bool door_open_boot   = 9;
+  bool door_open_top    = 10;
+  bool check_engine     = 11;
+  bool low_fuel         = 12;
+  bool seat_belt        = 13;
+  bool high_beam        = 14;
+}
+
+// Aggregates all four AutoNET cluster CAN messages into one gRPC message.
+message ClusterUiBasic {
+  DrivetrainStatus drivetrain    = 1;
+  EngineHealth     engine_health = 2;
+  FuelRange        fuel_range    = 3;
+  VehicleStatus    vehicle_status = 4;
+}
+
+// Server-streaming service: clients subscribe and receive continuous updates.
+service ClusterUiBasicService {
+  rpc Subscribe(SubscribeRequest) returns (stream ClusterUiBasic);
+}
