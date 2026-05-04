@@ -1,12 +1,13 @@
 # SocketCanGW
 
-A CAN-to-gRPC gateway that bridges SocketCAN interfaces to Ethernet.
-It discovers all `canX` / `vcanX` interfaces, listens for CAN frames in
-dedicated threads, decodes them against the AutoNET DBC signal layout, and
-streams protobuf-encoded updates to gRPC subscribers in real time.
+A CAN-to-VHAL bridge written in C++. It reads raw CAN frames from SocketCAN
+interfaces (`canX` / `vcanX`), decodes them against the AutoNET DBC signal
+layout, and pushes the decoded vehicle properties into **vhal-core** via gRPC
+`SetValues`. It is a **gRPC client** of vhal-core — not a server.
 
 When no CAN data arrives for more than 1 second, the last known snapshot is
-re-broadcast every second (safety watchdog).
+re-pushed every second (safety watchdog), keeping the vhal-core property store
+live even when the CAN bus is quiet.
 
 ---
 
@@ -20,7 +21,6 @@ sudo apt install -y \
     can-utils \
     cmake \
     build-essential \
-    pkg-config \
     python3-pip
 ```
 
@@ -42,46 +42,55 @@ sudo ip link add dev vcan0 type vcan && sudo ip link set up vcan0
 
 ## Building
 
+SocketCanGW is built via the **ic-rpi superbuild** — it cannot be built
+standalone because it requires the VehicleServer gRPC proto stubs installed by
+vhal-core's cmake install step.
+
 ```bash
-# From the SocketCanGW directory:
-
-# 1. Fetch and build dependencies (gRPC, protobuf, etc.) — first run takes a few minutes
-conan install . --output-folder=build --build=missing
-
-# 2. Configure
-cmake -B build \
-      -DCMAKE_TOOLCHAIN_FILE=build/conan_toolchain.cmake \
-      -DCMAKE_BUILD_TYPE=Release
-
-# 3. Compile
-cmake --build build
+# From the ic-rpi root:
+./scripts/build.sh --target pc    # or --target rpi
 ```
 
-The binary lands at:
+The binary lands in the staging area at:
 
 ```
-build/socket_can_gw
+./build/install/bin/socket-can-gw
 ```
 
 ---
 
 ## Running
 
+socket-can-gw is the **CAN master** and starts before vhal-core in the process
+chain. Its VhalPusher gRPC thread connects to vhal-core automatically once
+vhal-core is up — no explicit wait is needed.
+
 ```bash
-./build/socket_can_gw
+# Typical startup order (handled by car-ui-start.sh):
+socket-can-gw &          # starts first — CAN frames decoded immediately
+sleep 1
+vhal-core &              # gRPC server; socket-can-gw connects once it binds
+sleep 1
+vhal-gateway &
+exec cluster-ui
 ```
 
-The gateway:
-1. Discovers all `canX` / `vcanX` interfaces currently up.
-2. Opens a raw SocketCAN socket for each and starts a reader thread.
-3. Starts a gRPC server on **`0.0.0.0:50051`**.
+To run socket-can-gw manually after deploying:
+
+```bash
+/opt/car-ui/bin/socket-can-gw
+```
 
 Example startup output:
 
 ```
-Opened CAN interface: vcan0
-SocketCanGW listening on 0.0.0.0:50051
+[VhalPusher] connecting to vhal-core at localhost:50051
+[SocketCanGW] opened interface: vcan0
+[VhalPusher] SetValues ok
 ```
+
+If vhal-core is not yet up, `SetValues failed: failed to connect to all addresses`
+is logged but the gateway continues running and retries automatically.
 
 ---
 
@@ -90,14 +99,18 @@ SocketCanGW listening on 0.0.0.0:50051
 Use `cansend` (from `can-utils`) to inject frames manually:
 
 ```bash
-# DrivetrainStatus — 100 km/h, 2000 rpm, DRIVE (8), 25% throttle
-cansend vcan0 00000040#E803401F08003F00
+# DrivetrainStatus (0x100) — 100 km/h, 2000 rpm, DRIVE gear, 25% throttle
+cansend vcan0 100#E803401F08003F00
 
-# EngineHealth — 85°C coolant, 3.5 bar oil, 12.5 V battery, 60% load
-cansend vcan0 00000041#7A230A96
+# EngineHealth (0x101) — 85°C coolant (raw 125 = 85+40), 35 oil, 125 bat, 60% load
+cansend vcan0 101#7D230A7D
+
+# FuelRange (0x102) — 62.5% fuel (raw 156), 300 km range
+cansend vcan0 102#9C2C01
+
+# VehicleStatus (0x103) — hand brake ON (bit 0 set)
+cansend vcan0 103#01
 ```
-
-> Extended CAN IDs require 8 hex digits in `cansend` format.
 
 ### Using the AutoNET simulator
 
@@ -108,24 +121,6 @@ with realistic varying values:
 python3 ../AutoNET/simulator/can-sim.py \
     --dbcfile ../AutoNET/networks/CAN/AutoNET.dbc \
     --usecase ../AutoNET/simulator/usecases/basic_cluster_ui.json
-```
-
----
-
-## Subscribing via gRPC
-
-Any gRPC client can subscribe to the `ClusterUiBasicService/Subscribe` RPC.
-The server streams a `ClusterUiBasic` message on every CAN event (or every
-second from the watchdog).
-
-**Quick test with grpcurl:**
-
-```bash
-# Install: https://github.com/fullstorydev/grpcurl
-grpcurl -plaintext \
-    -proto proto/ClusterUiBasic.proto \
-    localhost:50051 \
-    autonet.cluster.ClusterUiBasicService/Subscribe
 ```
 
 ---
@@ -143,20 +138,19 @@ candump -d vcan0         # with timestamps
 
 ```
 SocketCanGW/
-├── CMakeLists.txt              # CMake build definition
+├── CMakeLists.txt              # CMake build definition (requires vhal-core targets)
 ├── conanfile.py                # Conan 2 dependency manifest
-├── proto/
-│   └── ClusterUiBasic.proto    # gRPC service + four CAN message types
 └── src/
+    ├── main.cc                 # Entry point — VhalPusher + CanGateway startup
     ├── can_defs.h              # CAN IDs and signal descriptors
     ├── can_decoder.h/.cc       # Intel-byte-order bit extraction
     ├── socket_can_iface.h/.cc  # Per-interface SocketCAN socket + reader thread
-    ├── can_gateway.h/.cc       # Decoder orchestration, watchdog, subscriber list
-    ├── grpc_service.h/.cc      # gRPC server-streaming RPC handler
-    └── main.cc                 # Entry point
+    ├── can_gateway.h/.cc       # Decoder orchestration, watchdog
+    └── vhal_pusher.h/.cc       # gRPC client — calls vhal-core SetValues
 ```
 
-See `CLAUDE.md` for full architecture details, signal tables, and extension guides.
+See `CLAUDE.md` for full architecture details, signal tables, startup model,
+and extension guides.
 
 ---
 

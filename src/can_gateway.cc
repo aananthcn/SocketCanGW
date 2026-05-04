@@ -4,41 +4,15 @@
 
 #include <net/if.h>
 #include <linux/can.h>
-#include <iostream>
 #include <chrono>
+#include <iostream>
 #include <thread>
 
 namespace autonet {
 
-// SubscriberSession -------------------------------------------------------
-
-void SubscriberSession::push(const autonet::cluster::ClusterUiBasic& msg) {
-    std::unique_lock<std::mutex> lk(mu_);
-    if (closed_) return;
-    queue_.push(msg);
-    cv_.notify_one();
-}
-
-bool SubscriberSession::pop(autonet::cluster::ClusterUiBasic& out,
-                             std::chrono::milliseconds timeout) {
-    std::unique_lock<std::mutex> lk(mu_);
-    cv_.wait_for(lk, timeout, [this] { return !queue_.empty() || closed_; });
-    if (closed_ || queue_.empty()) return false;
-    out = queue_.front();
-    queue_.pop();
-    return true;
-}
-
-void SubscriberSession::close() {
-    std::unique_lock<std::mutex> lk(mu_);
-    closed_ = true;
-    cv_.notify_all();
-}
-
-// CanGateway --------------------------------------------------------------
-
-CanGateway::CanGateway()
-    : last_rx_time_(std::chrono::steady_clock::now()) {}
+CanGateway::CanGateway(VhalPusher* pusher)
+    : pusher_(pusher)
+    , last_rx_time_(std::chrono::steady_clock::now()) {}
 
 CanGateway::~CanGateway() { shutdown(); }
 
@@ -84,26 +58,9 @@ void CanGateway::shutdown() {
         iface->stop();
     if (watchdog_thread_.joinable())
         watchdog_thread_.join();
-    std::unique_lock<std::mutex> lk(sub_mu_);
-    for (auto& s : subscribers_)
-        s->close();
-}
-
-std::shared_ptr<SubscriberSession> CanGateway::subscribe() {
-    auto session = std::make_shared<SubscriberSession>();
-    std::unique_lock<std::mutex> lk(sub_mu_);
-    subscribers_.push_back(session);
-    return session;
-}
-
-void CanGateway::unsubscribe(std::shared_ptr<SubscriberSession> session) {
-    session->close();
-    std::unique_lock<std::mutex> lk(sub_mu_);
-    subscribers_.remove(session);
 }
 
 void CanGateway::on_frame(const std::string& /*iface*/, const can_frame& frame) {
-    // Strip EFF/RTR/ERR flags to get the bare 29-bit CAN ID.
     uint32_t can_id    = frame.can_id & CAN_EFF_MASK;
     const uint8_t* data = frame.data;
 
@@ -119,62 +76,31 @@ void CanGateway::on_frame(const std::string& /*iface*/, const can_frame& frame) 
         last_rx_time_ = std::chrono::steady_clock::now();
     }
 
-    autonet::cluster::ClusterUiBasic snapshot;
+    CanSnapshot snap;
     {
         std::unique_lock<std::mutex> lk(data_mu_);
-        snapshot = last_known_;
+        snap = last_known_;
     }
-    broadcast(snapshot);
+    pusher_->push(snap);
 }
 
 void CanGateway::decode_drivetrain(const uint8_t* data) {
-    auto* d = last_known_.mutable_drivetrain();
-    d->set_speed_kmh   (static_cast<float>(decode_signal(data, kSigSpeed)));
-    d->set_engine_rpm  (static_cast<float>(decode_signal(data, kSigRpm)));
-    d->set_throttle_pos(static_cast<float>(decode_signal(data, kSigThrottle)));
-
-    // Cast raw gear value to proto Gear enum; unknown values are preserved in proto3.
-    auto gear_raw = static_cast<int>(extract_bits(data, kSigGear.start_bit,
-                                                  kSigGear.bit_length));
-    d->set_gear(static_cast<autonet::cluster::Gear>(gear_raw));
+    last_known_.speed_kmh = static_cast<float>(decode_signal(data, kSigSpeed));
+    last_known_.rpm       = static_cast<float>(decode_signal(data, kSigRpm));
+    last_known_.gear      = static_cast<int32_t>(
+        extract_bits(data, kSigGear.start_bit, kSigGear.bit_length));
 }
 
 void CanGateway::decode_engine_health(const uint8_t* data) {
-    auto* e = last_known_.mutable_engine_health();
-    e->set_coolant_temp   (static_cast<float>(decode_signal(data, kSigCoolant)));
-    e->set_oil_pressure   (static_cast<float>(decode_signal(data, kSigOilPres)));
-    e->set_battery_voltage(static_cast<float>(decode_signal(data, kSigBattery)));
-    e->set_engine_load    (static_cast<float>(decode_signal(data, kSigEngLoad)));
+    last_known_.coolant_c = static_cast<float>(decode_signal(data, kSigCoolant));
 }
 
 void CanGateway::decode_fuel_range(const uint8_t* data) {
-    auto* f = last_known_.mutable_fuel_range();
-    f->set_fuel_level_pct(static_cast<float>(decode_signal(data, kSigFuelPct)));
-    f->set_range_km      (static_cast<uint32_t>(decode_signal(data, kSigRangeKm)));
+    last_known_.fuel_pct = static_cast<float>(decode_signal(data, kSigFuelPct));
 }
 
 void CanGateway::decode_vehicle_status(const uint8_t* data) {
-    auto* v = last_known_.mutable_vehicle_status();
-    v->set_turn_left       (decode_bit(data, kBitTurnLeft));
-    v->set_turn_right      (decode_bit(data, kBitTurnRight));
-    v->set_hand_brake      (decode_bit(data, kBitHandBrake));
-    v->set_door_open_rf    (decode_bit(data, kBitDoorRF));
-    v->set_door_open_lf    (decode_bit(data, kBitDoorLF));
-    v->set_door_open_rr    (decode_bit(data, kBitDoorRR));
-    v->set_door_open_lr    (decode_bit(data, kBitDoorLR));
-    v->set_door_open_bonnet(decode_bit(data, kBitDoorBonnet));
-    v->set_door_open_boot  (decode_bit(data, kBitDoorBoot));
-    v->set_door_open_top   (decode_bit(data, kBitDoorTop));
-    v->set_check_engine    (decode_bit(data, kBitCheckEngine));
-    v->set_low_fuel        (decode_bit(data, kBitLowFuel));
-    v->set_seat_belt       (decode_bit(data, kBitSeatBelt));
-    v->set_high_beam       (decode_bit(data, kBitHighBeam));
-}
-
-void CanGateway::broadcast(const autonet::cluster::ClusterUiBasic& msg) {
-    std::unique_lock<std::mutex> lk(sub_mu_);
-    for (auto& s : subscribers_)
-        s->push(msg);
+    last_known_.hand_brake = decode_bit(data, kBitHandBrake);
 }
 
 void CanGateway::watchdog_loop() {
@@ -186,19 +112,17 @@ void CanGateway::watchdog_loop() {
         auto now = steady_clock::now();
 
         bool stale = false;
-        autonet::cluster::ClusterUiBasic snapshot;
+        CanSnapshot snap;
         {
             std::unique_lock<std::mutex> lk(data_mu_);
             stale = (now - last_rx_time_) >= seconds(1);
-            if (stale) snapshot = last_known_;
+            if (stale) snap = last_known_;
         }
 
         if (stale && (now - last_wd_send) >= seconds(1)) {
-            // No CAN data for ≥1 s: re-broadcast last known values.
-            broadcast(snapshot);
+            pusher_->push(snap);
             last_wd_send = now;
         } else if (!stale) {
-            // CAN data is flowing normally: keep watchdog timer aligned.
             last_wd_send = now;
         }
     }

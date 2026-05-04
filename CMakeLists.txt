@@ -5,71 +5,59 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-# ── Dependencies (Conan-managed) ──────────────────────────────────────────────
+# ── External dependencies (Conan-managed) ─────────────────────────────────────
 find_package(protobuf REQUIRED CONFIG)
 find_package(gRPC     REQUIRED CONFIG)
 
-# Conan's build modules locate protoc and grpc_cpp_plugin via find_program(),
-# which hits any system-installed binary in PATH before the Conan-managed one.
-# Use the package-folder variables set by CMakeDeps to bypass this.
-set(PROTOC_EXE      "${protobuf_PACKAGE_FOLDER_RELEASE}/bin/protoc")
-set(GRPC_CPP_PLUGIN "${grpc_PACKAGE_FOLDER_RELEASE}/bin/grpc_cpp_plugin")
-
-# If system libprotobuf-dev is installed, its /usr/include headers would be
-# found before the Conan ones (which arrive as -isystem), causing version
-# mismatch errors in generated pb.h. Prepend Conan's path as a -I flag.
+# Conan places protobuf's generated headers in a non-system path.
+# Prepend it so they take precedence over any system libprotobuf-dev headers.
 include_directories(BEFORE "${protobuf_INCLUDE_DIRS_RELEASE}")
 
-# ── Proto code generation ─────────────────────────────────────────────────────
-set(PROTO_FILE    ${CMAKE_SOURCE_DIR}/proto/ClusterUiBasic.proto)
-set(PROTO_GEN_DIR ${CMAKE_BINARY_DIR}/generated)
-file(MAKE_DIRECTORY ${PROTO_GEN_DIR})
-
-set(PB_CC      ${PROTO_GEN_DIR}/ClusterUiBasic.pb.cc)
-set(PB_H       ${PROTO_GEN_DIR}/ClusterUiBasic.pb.h)
-set(GRPC_PB_CC ${PROTO_GEN_DIR}/ClusterUiBasic.grpc.pb.cc)
-set(GRPC_PB_H  ${PROTO_GEN_DIR}/ClusterUiBasic.grpc.pb.h)
-
-add_custom_command(
-    OUTPUT  ${PB_CC} ${PB_H} ${GRPC_PB_CC} ${GRPC_PB_H}
-    COMMAND ${PROTOC_EXE}
-            --proto_path=${CMAKE_SOURCE_DIR}/proto
-            --cpp_out=${PROTO_GEN_DIR}
-            --grpc_out=${PROTO_GEN_DIR}
-            --plugin=protoc-gen-grpc=${GRPC_CPP_PLUGIN}
-            ${PROTO_FILE}
-    DEPENDS ${PROTO_FILE}
-    COMMENT "Generating protobuf/gRPC C++ from ClusterUiBasic.proto"
-)
-
-add_library(cluster_ui_basic_proto STATIC ${PB_CC} ${GRPC_PB_CC})
-target_include_directories(cluster_ui_basic_proto PUBLIC
-    $<BUILD_INTERFACE:${PROTO_GEN_DIR}>
-)
-target_link_libraries(cluster_ui_basic_proto PUBLIC
-    protobuf::libprotobuf
-    gRPC::grpc++
-)
-target_compile_options(cluster_ui_basic_proto PRIVATE -Wno-unused-parameter)
+# ── vhal-core exported targets ────────────────────────────────────────────────
+# socket-can-gw is a gRPC CLIENT of vhal-core: it calls SetValues to push CAN
+# data into vhal-core's property store.  We consume the installed VehicleServer
+# proto stubs that vhal-core's cmake --install placed in the staging area.
+#
+# The superbuild declares DEPENDS vhal-core so these files are guaranteed to
+# exist before this CMakeLists.txt is configured.
+#
+# vhal-types-targets.cmake must be included FIRST: vhal-ipc-grpc-targets.cmake
+# declares GRPCVehicleHardware which references vhal-types::VehicleHalUtils and
+# vhal-types::IVehicleHardware.  CMake validates all declared target dependencies
+# at include time, so those targets must already exist.
+set(_VHAL_TYPES_TARGETS
+    "${CMAKE_INSTALL_PREFIX}/lib/cmake/vhal-types/vhal-types-targets.cmake")
+set(_VHAL_IPC_TARGETS
+    "${CMAKE_INSTALL_PREFIX}/lib/cmake/vhal-ipc-grpc/vhal-ipc-grpc-targets.cmake")
+foreach(_f IN ITEMS "${_VHAL_TYPES_TARGETS}" "${_VHAL_IPC_TARGETS}")
+    if(NOT EXISTS "${_f}")
+        message(FATAL_ERROR
+            "vhal-core targets not found at:\n  ${_f}\n"
+            "Build via the ic-rpi superbuild (build.sh) which builds vhal-core first.")
+    endif()
+    include("${_f}")
+endforeach()
 
 # ── Gateway library ───────────────────────────────────────────────────────────
 add_library(gw_lib STATIC
     src/can_decoder.cc
     src/socket_can_iface.cc
     src/can_gateway.cc
-    src/grpc_service.cc
+    src/vhal_pusher.cc
 )
-target_include_directories(gw_lib PUBLIC src)
+target_include_directories(gw_lib PUBLIC
+    src
+    ${CMAKE_INSTALL_PREFIX}/include   # VehicleServer.pb.h, VehiclePropValue.pb.h, etc.
+)
 target_compile_options(gw_lib PRIVATE -Wall -Wextra -Werror)
 target_link_libraries(gw_lib PUBLIC
-    cluster_ui_basic_proto
+    vhal-ipc-grpc::VehicleServerProtoStub
     gRPC::grpc++
 )
 
 # ── Executable ────────────────────────────────────────────────────────────────
-add_executable(socket_can_gw src/main.cc)
-target_compile_options(socket_can_gw PRIVATE -Wall -Wextra -Werror)
-target_link_libraries(socket_can_gw PRIVATE
-    gw_lib
-    gRPC::grpc++
-)
+add_executable(socket-can-gw src/main.cc)
+target_compile_options(socket-can-gw PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(socket-can-gw PRIVATE gw_lib)
+
+install(TARGETS socket-can-gw RUNTIME DESTINATION bin)

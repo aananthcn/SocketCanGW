@@ -2,14 +2,18 @@
 
 ## Project Overview
 
-**SocketCanGW** is a CAN-to-Ethernet gateway written in C++. It bridges SocketCAN
-interfaces (physical `canX` or virtual `vcanX`) to Ethernet protocols, starting
-with **gRPC** (server-streaming). The gateway is event-driven: each received CAN
-frame is immediately decoded, packed into a protobuf message, and pushed to all
-connected gRPC subscribers.
+**SocketCanGW** is a CAN-to-VHAL bridge written in C++. It reads raw CAN frames from
+SocketCAN interfaces (physical `canX` or virtual `vcanX`), decodes them into vehicle
+property values, and pushes those values into **vhal-core** via gRPC `SetValues`.
 
-A watchdog ensures that when no CAN frames arrive for more than 1 second the last
-known protobuf snapshot is re-broadcast every second to keep subscribers alive.
+It is a **gRPC client** of vhal-core — not a server. The data flow is:
+
+```
+CAN bus  →  socket-can-gw (gRPC client)  →  vhal-core (gRPC server)  →  cluster-ui
+```
+
+A watchdog thread re-pushes the last-known snapshot to vhal-core once per second when
+no new CAN frames arrive, keeping the property store live even when the bus is quiet.
 
 ---
 
@@ -22,46 +26,77 @@ SocketCanGW/
 ├── README.md                        # Getting-started guide
 ├── CMakeLists.txt                   # Top-level CMake build definition
 ├── conanfile.py                     # Conan 2 dependency manifest
-├── proto/
-│   └── ClusterUiBasic.proto         # ClusterUiBasicService + all four message types
 └── src/
-    ├── main.cc                      # Entry point — device discovery, gRPC server startup
-    ├── can_defs.h                   # CAN IDs, SignalDesc constants (all four messages)
+    ├── main.cc                      # Entry point — VhalPusher + CanGateway startup
+    ├── can_defs.h                   # CAN IDs and SignalDesc constants
     ├── can_decoder.h / .cc          # extract_bits, decode_signal, decode_bit
     ├── socket_can_iface.h / .cc     # One SocketCAN socket + reader thread per interface
-    ├── can_gateway.h / .cc          # Aggregates frames → protobuf; watchdog; subscriber list
-    ├── grpc_service.h / .cc         # ClusterUiBasicService::Subscribe RPC implementation
+    ├── can_gateway.h / .cc          # Aggregates CAN frames → CanSnapshot; watchdog
+    ├── vhal_pusher.h / .cc          # gRPC client — calls vhal-core SetValues
 ```
 
 ---
 
 ## Build System
 
-**CMake 3.22+** with **Conan 2** for dependency management (same as the sibling
-`cluster-ui` project). gRPC and protobuf are fetched by Conan; the `protoc` and
-`grpc_cpp_plugin` executables are used in a `add_custom_command` to generate C++
-from `ClusterUiBasic.proto` at build time into `build/generated/`.
+**CMake 3.22+** with **Conan 2** for dependency management. Built via the `ic-rpi`
+superbuild (`build.sh`); not intended to be built standalone because it requires the
+vhal-ipc-grpc targets exported by `vhal-core`'s cmake install.
 
-Build steps:
-```bash
-conan install . --output-folder=build --build=missing
-cmake -B build -DCMAKE_TOOLCHAIN_FILE=build/conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-```
-
-Binary lands at `build/socket_can_gw`.
+The superbuild declares `DEPENDS vhal-core` for this project so vhal-core's installed
+VehicleServer proto stubs are available in the staging area before this configures.
 
 ---
 
 ## Architecture
 
+### Startup Order and CAN-First Design
+
+socket-can-gw is the **CAN master**: it owns the SocketCAN interfaces and must
+be ready to receive frames as soon as the CAN bus is active, independent of the
+rest of the software stack.
+
+For this reason socket-can-gw **starts before vhal-core**:
+
+```
+can-setup.service  →  can0 / can1 up
+car-ui-start.sh    →  socket-can-gw &   ← CAN master, starts immediately
+                   →  (sleep 1)
+                   →  vhal-core &        ← gRPC server, starts 1 s later
+                   →  (sleep 1)
+                   →  vhal-gateway &
+                   →  exec cluster-ui
+```
+
+The gRPC connection is handled by `VhalPusher` independently of the CAN
+reader threads:
+
+- `VhalPusher::start()` creates the gRPC channel immediately.
+- CAN frames decoded before vhal-core is ready queue up as a `CanSnapshot`
+  in `VhalPusher`; RPC calls return `UNAVAILABLE` and are logged, but the
+  channel stays alive.
+- gRPC channels reconnect automatically. Once vhal-core binds on `:50051`,
+  the next `SetValues` call succeeds without any manual retry in the
+  application.
+- The watchdog ensures vhal-core is fully populated within 1 s of it
+  becoming available.
+
+**No CAN frames are lost** because `CanGateway` maintains `last_known_` and
+the watchdog re-pushes it. At worst, a property value is delayed by up to
+one watchdog cycle (1 s) during startup.
+
 ### Threading Model
 
-| Thread | Owner | Role |
+| Thread         | Owner          | Role                                              |
 |---|---|---|
-| CAN reader (×N) | `SocketCanIface` | Blocks on `read()`, calls `CanGateway::on_frame()` |
-| Watchdog | `CanGateway` | Wakes every 100 ms; re-broadcasts when CAN silent ≥1 s |
-| gRPC handler (×M) | gRPC thread pool | Runs `Subscribe()` RPC per client, blocks on session queue |
+| CAN reader (×N)| `SocketCanIface` | Blocks on `read()`, calls `CanGateway::on_frame()` |
+| Watchdog       | `CanGateway`   | Polls every 100 ms; re-pushes when CAN silent ≥1 s |
+| Pusher worker  | `VhalPusher`   | Dequeues snapshots, calls `SetValues` on vhal-core |
+
+The CAN reader and watchdog threads are completely independent of the gRPC
+connection state. They produce snapshots regardless of whether vhal-core is
+reachable; the pusher worker absorbs connection failures and retries via the
+gRPC channel's built-in reconnection logic.
 
 ### Data Flow
 
@@ -70,47 +105,53 @@ vcan0/can0  ──► SocketCanIface::read_loop()
                      │ can_frame
                      ▼
              CanGateway::on_frame()
-                     │ decode → update last_known_
+                     │ decode → update last_known_ (CanSnapshot)
                      ▼
-             CanGateway::broadcast()
-                     │ push ClusterUiBasic
+             VhalPusher::push(snapshot)
+                     │ enqueue (latest snapshot overwrites pending)
                      ▼
-         SubscriberSession queues (one per gRPC client)
-                     │ pop
+             VhalPusher::worker thread
+                     │ SetValues RPC  [fails with UNAVAILABLE until vhal-core is up;
+                     │                 gRPC channel reconnects automatically]
                      ▼
-         ServerWriter<ClusterUiBasic>::Write() → gRPC client
+             vhal-core VehicleServer (gRPC server on localhost:50051)
 ```
 
 ### Watchdog Behavior
 
 - `last_rx_time_` is updated on every successfully decoded frame.
-- The watchdog thread polls every 100 ms. When `now − last_rx_time_ ≥ 1 s`,
-  it calls `broadcast(last_known_)` at most once per second.
-- When CAN data resumes, `last_wd_send` is reset and the watchdog becomes dormant.
+- The watchdog thread polls every 100 ms. When `now − last_rx_time_ ≥ 1 s`, it
+  calls `pusher_->push(last_known_)` at most once per second.
+- When CAN data resumes, the watchdog becomes dormant again.
+- During startup (vhal-core not yet up), the watchdog's periodic pushes serve
+  as natural retries — once the channel reconnects, the next watchdog tick
+  populates vhal-core with the latest known state.
 
 ---
 
-## Proto File: ClusterUiBasic.proto
+## CAN → VHAL Property Mapping
 
-Packs the four AutoNET CAN messages into one proto type:
+| CAN message        | Signal         | VHAL Property      | Prop ID    | Unit / type          |
+|---|---|---|---|---|
+| DrivetrainStatus 0x100 | Speed_kmh  | PERF_VEHICLE_SPEED | 0x11600207 | float, m/s (÷3.6)   |
+|                    | EngineRPM      | ENGINE_RPM         | 0x11600305 | float, rpm            |
+|                    | Gear           | GEAR_SELECTION     | 0x11400400 | int32, VehicleGear    |
+| EngineHealth 0x101 | CoolantTemp    | ENGINE_COOLANT_TEMP| 0x11600301 | float, °C             |
+| FuelRange 0x102    | FuelPct        | FUEL_LEVEL         | 0x11600307 | float, ml (×500)      |
+| VehicleStatus 0x103| HandBrake bit  | PARKING_BRAKE_ON   | 0x11200402 | int32 bool (0/1)      |
 
-| Proto field | CAN ID | Bytes |
-|---|---|---|
-| `DrivetrainStatus` | 0x40 | 8 |
-| `EngineHealth`     | 0x41 | 8 |
-| `FuelRange`        | 0x42 | 8 |
-| `VehicleStatus`    | 0x43 | 8 |
-
-The `Gear` enum values match the DBC `VAL_` table exactly
-(0=UNKNOWN, 1=NEUTRAL, 2=REVERSE, 4=PARK, 8=DRIVE, 16–4096=GEAR_1…GEAR_9).
+**Unit conversions:**
+- `PERF_VEHICLE_SPEED`: VHAL unit is m/s → send `speed_kmh / 3.6`
+- `FUEL_LEVEL`: VHAL unit is millilitres (50 L tank) → send `fuel_pct * 500.0`
+- `GEAR_SELECTION`: DBC `VAL_` values match VehicleGear enum exactly — no conversion
 
 ---
 
 ## CAN Signal Decoding
 
 All signals use **Intel (little-endian) byte order, unsigned** (`@1+` in DBC).
-`extract_bits(data, start_bit, length)` in `can_decoder.cc` reads bits LSB-first
-across bytes. Physical value = `raw * factor + offset`.
+`extract_bits(data, start_bit, length)` reads bits LSB-first across bytes.
+Physical value = `raw × factor + offset`.
 
 | Message | Signal | start_bit | len | factor | offset |
 |---|---|---|---|---|---|
@@ -130,18 +171,13 @@ across bytes. Physical value = `raw * factor + offset`.
 
 ## Extending the Gateway
 
-### Adding a new CAN message
+### Adding a new CAN signal → VHAL property
 
-1. Add the CAN ID constant to `can_defs.h`.
+1. Add the CAN ID constant to `can_defs.h` if it is a new message.
 2. Add `SignalDesc` constants for each signal.
-3. Add the signal fields to `ClusterUiBasic.proto` (or a new proto message).
-4. Add a `decode_*()` method to `CanGateway` and call it from `on_frame()`.
-
-### Adding a new Ethernet protocol (e.g., MQTT, DDS)
-
-1. Add a new bridge class (analogous to `grpc_service.h/.cc`).
-2. Have it call `gateway_.subscribe()` / `gateway_.unsubscribe()` to tap the data stream.
-3. Register it alongside the gRPC server in `main.cc`.
+3. Add a decode method in `CanGateway` and call it from `on_frame()`.
+4. Add the new field to `CanSnapshot` (in `vhal_pusher.h`).
+5. Map it to a VHAL property in `VhalPusher::do_set_values()`.
 
 ---
 
@@ -152,18 +188,15 @@ across bytes. Physical value = `raw * factor + offset`.
 sudo modprobe vcan
 sudo ip link add dev vcan0 type vcan && sudo ip link set up vcan0
 
-# Install dependencies and configure
-conan install . --output-folder=build --build=missing
-cmake -B build -DCMAKE_TOOLCHAIN_FILE=build/conan_toolchain.cmake -DCMAKE_BUILD_TYPE=Release
+# Build (from ic-rpi root — superbuild handles dependencies)
+./scripts/build.sh --target pc
 
-# Build
-cmake --build build
-
-# Run
-./build/socket_can_gw
+# Deploy and run (socket-can-gw starts first — CAN master; vhal-core follows 1 s later)
+./scripts/deploy.sh --target pc
+./scripts/run.sh --target pc
 
 # Inject a test frame (DrivetrainStatus: 100 km/h, 2000 rpm, DRIVE, 25%)
-cansend vcan0 00000040#E803401F08003F00
+cansend vcan0 00000100#E803401F08003F00
 
 # Monitor CAN traffic
 candump vcan0
